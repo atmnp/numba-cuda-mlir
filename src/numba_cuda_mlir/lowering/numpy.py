@@ -1370,9 +1370,8 @@ def _slice_bounds(builder, array, slice_value, dim=0):
     step = index_of(1) if step is None else index_of(step)
     zero, one = index_of(0), index_of(1)
     zero_step = arith.cmpi(arith.CmpIPredicate.eq, step, zero)
-    error_memref = builder._get_or_create_error_global()
     with scf.if_ctx_manager(zero_step):
-        set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+        builder.set_error_code(KERNEL_ERROR_CODES[ValueError])
         scf.yield_([])
     # Use a safe divisor and empty bounds while the launcher reports the error.
     step = arith.select(zero_step, one, step)
@@ -1623,7 +1622,6 @@ def lower_uni_tuple_getitem(builder, target, args, kwargs):
         case tuple(), ir.Value():
             tup = builder.lower_literal_if_needed(tup)
             index = index_of(index)
-            error_memref = builder._get_or_create_error_global()
             cases = ir.DenseI64ArrayAttr.get(range(len(tup)))
 
             # The bounds check lives in its own zero-result switch
@@ -1631,7 +1629,7 @@ def lower_uni_tuple_getitem(builder, target, args, kwargs):
             # elements) are still checked; the leaf switches below
             # only select.
             def oob_default(op):
-                set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[IndexError])
+                builder.set_error_code(KERNEL_ERROR_CODES[IndexError])
                 scf.yield_([])
 
             def oob_case(op, case_index, case_value):
@@ -1974,7 +1972,6 @@ def lower_array_tuple_getitem(builder: MLIRLower, target, args, kwargs):
     n_indexed = len(tuple_indices)
     n_trailing = source_rank - n_indexed
 
-    error_memref = builder._get_or_create_error_global()
     zero = arith.constant(result=T.index(), value=0)
     dims = [memref.dim(array, index_of(i)) for i in range(source_rank)]
 
@@ -2001,7 +1998,7 @@ def lower_array_tuple_getitem(builder: MLIRLower, target, args, kwargs):
                 is_scalar.append(False)
                 is_not_positive = arith.cmpi(arith.CmpIPredicate.sle, strides[-1], zero)
                 with scf.if_ctx_manager(is_not_positive):
-                    set_error_code_if_zero(error_memref, KERNEL_ERROR_CODES[ValueError])
+                    builder.set_error_code(KERNEL_ERROR_CODES[ValueError])
                     scf.yield_([])
             case int() | ir.Value() as value:
                 index_type = tuple_numba_type.types[dim]

@@ -23,9 +23,6 @@ from numba_cuda_mlir.numba_cuda.datamodel.registry import DataModelManager, regi
 from numba_cuda_mlir.numba_cuda.types import misc as nb_types_misc
 from numba_cuda_mlir.numba_cuda.types.ext_types import GridGroup as GridGroupClass
 from numba_cuda_mlir.type_defs import float_types
-from numba_cuda_mlir.lowering_utilities.type_conversions import (
-    to_mlir_type,
-)
 from numba_cuda_mlir.numba_cuda.types.containers import (
     NamedTuple,
     NamedUniTuple,
@@ -154,17 +151,30 @@ class StructModel(DataModel):
         pos = self.get_field_position(name)
         return self._members[pos]
 
+    def get_abi_fields(self):
+        return tuple(zip(self._fields, self._members, strict=True))
+
+    def get_field_value_type(self, pos):
+        if isinstance(typ := self.get_type(pos), (types.Array, types.BaseTuple)):
+            return get_struct_field_storage_type(self._dmm, typ)
+        return self.get_model(pos).get_value_type()
+
+    def get_field_data_type(self, pos):
+        if isinstance(self.get_type(pos), (types.Array, types.BaseTuple)):
+            return self.get_field_value_type(pos)
+        return self.get_model(pos).get_data_type()
+
     def get_value_type(self):
         if self._value_type is None:
             self._value_type = llvm.StructType.get_literal(
-                [model.get_value_type() for model in self._models]
+                [self.get_field_value_type(i) for i in range(self.field_count)]
             )
         return self._value_type
 
     def get_data_type(self):
         if self._data_type is None:
             self._data_type = llvm.StructType.get_literal(
-                [model.get_data_type() for model in self._models]
+                [self.get_field_data_type(i) for i in range(self.field_count)]
             )
         return self._data_type
 
@@ -177,16 +187,24 @@ class StructModel(DataModel):
     def _as(self, methname, builder, value, out_type):
         out = llvm.UndefOp(out_type).result
         for i, model in enumerate(self._models):
-            field = llvm.extractvalue(model.get_value_type(), value, [i])
-            converted = getattr(model, methname)(builder, field)
+            field = llvm.extractvalue(self.get_field_value_type(i), value, [i])
+            converted = (
+                field
+                if isinstance(self.get_type(i), (types.Array, types.BaseTuple))
+                else getattr(model, methname)(builder, field)
+            )
             out = llvm.insertvalue(out, converted, [i])
         return out
 
     def _from(self, methname, builder, value):
         out = llvm.UndefOp(self.get_value_type()).result
         for i, model in enumerate(self._models):
-            field = llvm.extractvalue(model.get_data_type(), value, [i])
-            converted = getattr(model, methname)(builder, field)
+            field = llvm.extractvalue(self.get_field_data_type(i), value, [i])
+            converted = (
+                field
+                if isinstance(self.get_type(i), (types.Array, types.BaseTuple))
+                else getattr(model, methname)(builder, field)
+            )
             out = llvm.insertvalue(out, converted, [i])
         return out
 
@@ -228,6 +246,21 @@ class StructModel(DataModel):
 
     def inner_models(self):
         return self._models
+
+
+def get_struct_field_storage_type(dmm, typ):
+    if isinstance(typ, types.Array):
+        from numba_cuda_mlir.lowering_utilities import memref_descriptor_type
+
+        return memref_descriptor_type(typ.ndim)
+    if isinstance(typ, types.BaseTuple):
+        members = typ.types
+    else:
+        model = dmm.lookup(typ)
+        if not isinstance(model, StructModel):
+            return model.get_data_type()
+        members = (member for _, member in model.get_abi_fields())
+    return llvm.StructType.get_literal([get_struct_field_storage_type(dmm, ty) for ty in members])
 
 
 class StoragePrimitiveModel(PrimitiveModel):
@@ -756,19 +789,42 @@ class FloatTF32TypeModel(StoragePrimitiveModel):
 
 
 @register_model(types.AggregateType)
-class AggregateTypeModel(PrimitiveModel):
+class AggregateTypeModel(StructModel):
     def __init__(self, dmm, fe_type):
-        # `new_identified` only fills an *opaque* struct of the same name; when a
-        # bodied one already exists it mints `Name.1` instead, so building the
-        # struct here directly would fork the type whenever `to_mlir_type` got
-        # there first. Go through the one path that resolves before creating.
-        be_type = to_mlir_type(fe_type)
-        types.AggregateType.record_named_type(be_type.name, fe_type)
-        self._fields = tuple(name for name, *_ in fe_type.fields)
-        super().__init__(dmm, fe_type, be_type)
+        members = (
+            [("storage", fe_type.get_bitfield_storage_type())]
+            if fe_type.is_bitfield_struct
+            else [(name, field_type) for name, field_type, *_ in fe_type.fields]
+        )
+        super().__init__(dmm, fe_type, members)
 
-    def get_field_position(self, name):
-        return self._fields.index(name)
+    def get_value_type(self):
+        if self._value_type is None:
+            st = llvm.StructType.get_identified(self.fe_type.name)
+            body = [self.get_field_value_type(i) for i in range(self.field_count)]
+            if st.opaque:
+                st = llvm.StructType.new_identified(self.fe_type.name, body)
+            elif list(st.body) != body:
+                raise TypeError(f"Conflicting MLIR layout for aggregate {self.fe_type.name!r}")
+            types.AggregateType.record_named_type(st.name, self.fe_type)
+            self._value_type = st
+        return self._value_type
+
+    # Existing device callers pass and return the identified value type.
+    def get_data_type(self):
+        return self.get_value_type()
+
+    get_argument_type = get_data_type
+    get_return_type = get_data_type
+
+    def as_data(self, builder, value):
+        return value
+
+    from_data = as_data
+    as_argument = as_data
+    from_argument = as_data
+    as_return = as_data
+    from_return = as_data
 
 
 @register_model(types.UnionType)

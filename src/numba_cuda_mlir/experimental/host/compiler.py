@@ -4,13 +4,14 @@
 from dataclasses import dataclass
 from typing import Any
 
+from numba_cuda_mlir.experimental.host.abi import validate_argument_type, validate_return_type
 from numba_cuda_mlir.experimental.host.descriptor import target
 from numba_cuda_mlir.experimental.host.call_graph import check_recursive_return_type
-from numba_cuda_mlir.experimental.host.execution import ExecutionEngine, scalar_ctype
+from numba_cuda_mlir.experimental.host.execution import ExecutionEngine
 from numba_cuda_mlir.experimental.host.lowering import Lower
 from numba_cuda_mlir.experimental.host.optimization import lower_to_llvm_dialect
 from numba_cuda_mlir import mlir_compiler
-from numba_cuda_mlir.numba_cuda import compiler, types, typing
+from numba_cuda_mlir.numba_cuda import compiler, typing
 from numba_cuda_mlir.numba_cuda.core.compiler_lock import global_compiler_lock
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
 from numba_cuda_mlir.numba_cuda.core.compiler_machinery import register_pass
@@ -41,11 +42,10 @@ class Backend(mlir_compiler.MLIRBackend):
     _name = "host_backend"
 
     def run_pass(self, state):
-        if not isinstance(state.return_type, types.NoneType):
-            try:
-                scalar_ctype(state.return_type)
-            except TypeError as exc:
-                raise TypingError(str(exc)) from exc
+        try:
+            validate_return_type(state.return_type, public=False)
+        except TypeError as exc:
+            raise TypingError(str(exc)) from exc
         check_recursive_return_type(state.metadata["targetoptions"], state.return_type)
         return super().run_pass(state)
 
@@ -57,9 +57,9 @@ class Backend(mlir_compiler.MLIRBackend):
 def compile_for_link(pyfunc, return_type, args, targetoptions, abi_name=None):
     try:
         for arg in args:
-            scalar_ctype(arg)
-        if return_type is not None and not isinstance(return_type, types.NoneType):
-            scalar_ctype(return_type)
+            validate_argument_type(arg)
+        if return_type is not None:
+            validate_return_type(return_type, public=False)
     except TypeError as exc:
         raise TypingError(str(exc)) from exc
     options = dict(targetoptions)
@@ -98,6 +98,7 @@ def compile_to_llvm_dialect(pyfunc, return_type, args, targetoptions):
 
 @global_compiler_lock
 def build_executable(cres, targetoptions):
+    validate_return_type(cres.signature.return_type, public=True)
     module, host_mlir = lower_to_llvm_dialect(cres)
     engine = ExecutionEngine(
         module, cres.signature, cres.metadata["mlir_entry"].symbol, targetoptions

@@ -160,7 +160,7 @@ def test_diamond_calls_share_transitive_dependency():
     assert caller(3) == 31
 
 
-@pytest.mark.parametrize("kind", ["keyword", "arity", "argument", "return"])
+@pytest.mark.parametrize("kind", ["keyword", "arity", "unsupported-argument", "return"])
 def test_invalid_composed_calls(kind):
     callee = host.host_jit(lambda x: (x, x) if kind == "return" else x)
     if kind == "keyword":
@@ -171,17 +171,17 @@ def test_invalid_composed_calls(kind):
 
         def caller(x):
             return callee(x, x)
-    elif kind == "argument":
+    elif kind == "unsupported-argument":
 
         def caller(x):
-            return callee((x, x))
+            return callee([x, x])
     else:
 
         def caller(x):
             return callee(x)
 
     with pytest.raises((TypingError, TypeError)):
-        host.host_jit(caller)(1)
+        host.host_jit(caller)(np.arange(3) if kind == "return" else 1)
 
 
 def test_cold_deep_call_chain():

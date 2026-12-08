@@ -374,6 +374,16 @@ def register_jitable(*args, typing_registry=None, **kwargs):
     return wrap(*args)
 
 
+_attribute_wrappers = {}
+
+
+def _get_attribute_wrapper(typeclass, attr):
+    for cls in typeclass.__mro__:
+        if (field := _attribute_wrappers.get((cls, attr))) is not None:
+            return field
+    return None
+
+
 def make_attribute_wrapper(typeclass, struct_attr, python_attr):
     """
     Make an automatic attribute wrapper exposing member named *struct_attr*
@@ -393,6 +403,8 @@ def make_attribute_wrapper(typeclass, struct_attr, python_attr):
 
     if not isinstance(typeclass, type) or not issubclass(typeclass, types.Type):
         raise TypeError("typeclass should be a Type subclass, got %s" % (typeclass,))
+
+    _attribute_wrappers[typeclass, python_attr] = struct_attr
 
     def get_attr_fe_type(typ):
         """

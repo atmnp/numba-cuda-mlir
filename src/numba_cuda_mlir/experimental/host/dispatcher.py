@@ -4,14 +4,53 @@
 import inspect
 from functools import update_wrapper
 
-from numba_cuda_mlir.experimental.host.execution import scalar_ctype
+import numpy as np
+
 from numba_cuda_mlir.experimental.host import call_graph
+from numba_cuda_mlir.experimental.host.abi import (
+    native_layout,
+    tuple_members,
+    validate_argument_type,
+)
 from numba_cuda_mlir.numba_cuda import types, typing
 from numba_cuda_mlir.numba_cuda.core import sigutils
 from numba_cuda_mlir.numba_cuda.core.compiler_lock import global_compiler_lock
 from numba_cuda_mlir.numba_cuda.core.errors import TypingError
+from numba_cuda_mlir.numba_cuda.np.numpy_support import from_dtype
 from numba_cuda_mlir.numba_cuda.typing.typeof import Purpose, typeof
 from numba_cuda_mlir.tools import get_dispatcher_symbol
+
+
+def _is_scalar(typ):
+    return isinstance(typ, (types.Boolean, types.Integer, types.Float))
+
+
+def _typeof_argument(value):
+    if isinstance(value, np.ndarray) and value.ndim == 0 and value.dtype.fields:
+        return from_dtype(value.dtype)
+    return typeof(value, Purpose.argument)
+
+
+def _matches_fixed_argument(actual, expected):
+    if actual == expected:
+        return True
+    if isinstance(actual, types.Array) and isinstance(expected, types.Array):
+        return (
+            actual.dtype == expected.dtype
+            and actual.ndim == expected.ndim
+            and (
+                expected.layout in ("A", actual.layout)
+                or (actual.ndim <= 1 and actual.layout == "C")
+            )
+            and (not expected.mutable or actual.mutable)
+            and (not expected.aligned or actual.aligned)
+        )
+    if isinstance(actual, types.BaseTuple) and isinstance(expected, types.BaseTuple):
+        current, target = tuple_members(actual), tuple_members(expected)
+        return len(current) == len(target) and all(
+            _matches_fixed_argument(a, e) for a, e in zip(current, target, strict=True)
+        )
+    return False
 
 
 class Dispatcher:
@@ -54,8 +93,8 @@ class Dispatcher:
         for annotation in self._arg_annotations:
             if annotation is not inspect.Signature.empty:
                 if not isinstance(annotation, types.Type):
-                    raise TypeError("host_jit annotations must be Numba scalar types")
-                scalar_ctype(annotation)
+                    raise TypeError("host_jit annotations must be Numba native types")
+                validate_argument_type(annotation)
 
     @property
     def _numba_type_(self):
@@ -81,7 +120,7 @@ class Dispatcher:
         if len(argtypes) != len(self._arg_annotations):
             raise TypeError(f"expected {len(self._arg_annotations)} arguments, got {len(argtypes)}")
         for typ in argtypes:
-            scalar_ctype(typ)
+            validate_argument_type(typ)
         symbol = get_dispatcher_symbol(self, argtypes)
         specialization = call_graph.pending_body(symbol)
         if specialization is not None and specialization.result is None:
@@ -113,9 +152,10 @@ class Dispatcher:
             annotation if isinstance(annotation, types.Type) else types.unliteral(actual)
             for annotation, actual in zip(self._arg_annotations, args, strict=True)
         )
+        argtypes = self._select_fixed_signature(argtypes)
         for actual, expected in zip(args, argtypes, strict=True):
             actual = types.unliteral(actual)
-            scalar_ctype(actual)
+            validate_argument_type(actual)
             # Match the Python entry point's ctypes integer-argument policy.
             if isinstance(actual, types.Float) and isinstance(expected, types.Integer):
                 raise TypeError(
@@ -178,15 +218,39 @@ class Dispatcher:
             raise TypeError("host_jit does not support keyword arguments")
         if len(args) != len(self._arg_annotations):
             raise TypeError(f"expected {len(self._arg_annotations)} arguments, got {len(args)}")
-        # Validate actual scalars before annotations select the specialization;
-        # execution owns their subsequent Python-to-native slot conversion.
-        actual_types = tuple(typeof(value, Purpose.argument) for value in args)
-        for typ in actual_types:
-            scalar_ctype(typ)
-        return tuple(
-            annotation if isinstance(annotation, types.Type) else actual_type
-            for annotation, actual_type in zip(self._arg_annotations, actual_types, strict=True)
-        )
+        candidates = self._arg_annotations
+        if not self._can_compile and len(self.overloads) == 1:
+            candidates = tuple(
+                annotation if isinstance(annotation, types.Type) or _is_scalar(typ) else typ
+                for annotation, typ in zip(candidates, next(iter(self.overloads)), strict=True)
+            )
+        argtypes = []
+        for candidate, value in zip(candidates, args, strict=True):
+            if isinstance(candidate, types.Type) and not _is_scalar(candidate):
+                argtypes.append(candidate)
+                continue
+            actual = _typeof_argument(value)
+            layout = native_layout(actual)
+            if _is_scalar(candidate) and not _is_scalar(layout.frontend_type):
+                raise TypeError(f"host_jit expected a scalar for {candidate}")
+            argtypes.append(candidate if isinstance(candidate, types.Type) else actual)
+        return self._select_fixed_signature(tuple(argtypes))
+
+    def _select_fixed_signature(self, argtypes):
+        if not self._can_compile and argtypes not in self.overloads:
+            matches = [
+                signature
+                for signature in self.overloads
+                if all(
+                    _matches_fixed_argument(actual, expected)
+                    for actual, expected in zip(argtypes, signature, strict=True)
+                )
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                raise TypeError(f"ambiguous host_jit signatures for {argtypes}")
+        return argtypes
 
     @property
     def signatures(self):

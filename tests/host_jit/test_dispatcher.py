@@ -25,9 +25,9 @@ def test_signature_annotation_precedence():
     assert compiled(np.int32(41)) == 41
 
 
-@pytest.mark.parametrize("value", [np.arange(3), (1, 2), [1, 2], 1 + 2j, "text"])
+@pytest.mark.parametrize("value", [[1, 2], 1 + 2j, "text"])
 @pytest.mark.parametrize("annotated", [False, True])
-def test_reject_non_scalar_arguments(value, annotated):
+def test_reject_unsupported_arguments(value, annotated):
     @host_jit
     def inferred(value):
         return value
@@ -46,13 +46,13 @@ def test_reject_non_scalar_arguments(value, annotated):
     assert identity(42) == 42
 
 
-def test_reject_non_scalar_return():
+def test_reject_borrowed_return():
     @host_jit
     def pair(value):
         return value, value
 
-    with pytest.raises(TypingError):
-        pair(1)
+    with pytest.raises(TypeError, match="cannot return borrowed"):
+        pair(np.arange(3))
 
 
 def test_argument_count_and_keywords():
@@ -111,11 +111,11 @@ def test_direct_compile_boundaries(compile_name):
     else:
         assert result.entry_point(41) == 42
 
-    def pair(value):
-        return value, value
+    def unsupported(value):
+        return complex(value)
 
     with pytest.raises(TypingError):
-        compile_function(pair, None, (types.int64,), dispatcher.targetoptions)
+        compile_function(unsupported, None, (types.int64,), dispatcher.targetoptions)
 
 
 @pytest.mark.parametrize(

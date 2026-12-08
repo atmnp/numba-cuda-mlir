@@ -403,19 +403,9 @@ def _(ty: types.Type) -> ir.Type:
 
             return ArrayStorageLayout(ty).memref_type()
         case types.AggregateType():
-            st = llvm.StructType.get_identified(ty.name)
-            if st.opaque:
-                # Check if this is a bitfield struct
-                if ty.is_bitfield_struct:
-                    # Bitfield struct: get the storage type and convert to MLIR
-                    storage_type = ty.get_bitfield_storage_type()
-                    mlir_types = [to_mlir_type(storage_type)]
-                else:
-                    # Regular struct: create a field for each struct field
-                    numba_types = [i[1] for i in ty.fields if i[0] is not None]
-                    mlir_types = [to_mlir_type(ty) for ty in numba_types]
-                st = llvm.StructType.new_identified(ty.name, mlir_types)
-            return st
+            from numba_cuda_mlir.models import mlir_data_manager
+
+            return mlir_data_manager.lookup(ty).get_value_type()
         case types.UnionType():
             # Union is represented as an integer of the size of the largest variant
             # Use the size_bits property which handles all variant types

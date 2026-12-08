@@ -3,6 +3,7 @@
 
 import inspect
 
+from numba_cuda_mlir.experimental.host.abi import validate_return_type
 from numba_cuda_mlir.experimental.host.dispatcher import Dispatcher
 from numba_cuda_mlir.numba_cuda import types, typing
 from numba_cuda_mlir.numba_cuda.core import sigutils
@@ -11,7 +12,7 @@ from numba_cuda_mlir.numba_cuda.core.typeinfer import register_dispatcher
 
 
 def host_jit(func_or_sig=None, **options):
-    """Compile a scalar Python function for native host execution.
+    """Compile a Python function for native host execution.
 
     Uses the same Numba frontend and shared MLIR lowering infrastructure as the
     CUDA path, with three substitutions: a host target context, a host lowering
@@ -44,13 +45,12 @@ def host_jit(func_or_sig=None, **options):
 
     Notes
     -----
-    Experimental scalar-only API. Functions accept fixed positional parameters;
-    keyword arguments and non-scalar arguments or return values are unsupported.
-    A function may return None.
+    Experimental API. Functions accept fixed positional parameters and may
+    return None. Borrowed storage cannot be returned to Python.
 
     Explicit signatures fix the available overloads. Parameter annotations must
     agree with explicit signatures, and return annotations cannot be combined
-    with them. A return annotation requires all parameters to have Numba scalar
+    with them. A return annotation requires all parameters to have Numba native
     type annotations; None is also accepted as a return annotation.
 
     Each argument-type tuple has one compiled return type. Explicit signatures
@@ -118,7 +118,9 @@ def _compile_requested_signatures(dispatcher, signatures):
     if dispatcher._signature.return_annotation is not inspect.Signature.empty:
         raise TypeError("Cannot combine an explicit signature with a return annotation")
     for signature in signatures:
-        argtypes, _ = sigutils.normalize_signature(signature)
+        argtypes, return_type = sigutils.normalize_signature(signature)
+        if return_type is not None:
+            validate_return_type(return_type, public=True)
         if any(
             parameter is not inspect.Signature.empty and parameter != argtype
             for parameter, argtype in zip(dispatcher._arg_annotations, argtypes, strict=True)
@@ -134,8 +136,9 @@ def _compile_annotated_signature(dispatcher):
         return
     return_type = types.none if annotation is None else annotation
     if not isinstance(return_type, types.Type):
-        raise TypeError("host_jit annotations must be Numba scalar types or None")
+        raise TypeError("host_jit annotations must be Numba native types or None")
+    validate_return_type(return_type, public=True)
     arguments = dispatcher._arg_annotations
     if any(argument is inspect.Signature.empty for argument in arguments):
-        raise TypeError("A return annotation requires Numba scalar parameter annotations")
+        raise TypeError("A return annotation requires Numba native parameter annotations")
     dispatcher.compile(typing.signature(return_type, *arguments))
